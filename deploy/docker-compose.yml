@@ -1,0 +1,24 @@
+services:
+  keephealth-server:
+    build: ..
+    container_name: keephealth-server
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    environment:
+      PORT: ":8081"
+      DATA_DIR: "/app/data"
+      API_TOKEN: "${API_TOKEN:-change-me-please}"
+      CORS_ORIGIN: "${CORS_ORIGIN:-*}"
+      PUSH_WEBHOOK_URL: "${PUSH_WEBHOOK_URL:-}"
+      PUSH_WEBHOOK_TOKEN: "${PUSH_WEBHOOK_TOKEN:-}"
+    volumes:
+      - keephealth_data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  keephealth_data:

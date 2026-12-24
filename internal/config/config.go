@@ -1,0 +1,70 @@
+package config
+
+import (
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config 服务端运行配置，全部通过环境变量注入，零外部依赖。
+type Config struct {
+	Addr         string
+	DataDir      string
+	APIToken     string
+	CORSOrigin   string
+	PushWebhook  string
+	PushToken    string
+	PingInterval time.Duration
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	IdleTimeout  time.Duration
+}
+
+func Load() Config {
+	return Config{
+		Addr:         env("PORT", ":8081"),
+		DataDir:      env("DATA_DIR", "./data"),
+		APIToken:     env("API_TOKEN", "kangban-demo-token"),
+		CORSOrigin:   env("CORS_ORIGIN", "*"),
+		PushWebhook:  env("PUSH_WEBHOOK_URL", ""),
+		PushToken:    env("PUSH_WEBHOOK_TOKEN", ""),
+		PingInterval: time.Duration(envInt("PING_INTERVAL_SEC", 25)) * time.Second,
+		ReadTimeout:  time.Duration(envInt("READ_TIMEOUT_SEC", 15)) * time.Second,
+		WriteTimeout: time.Duration(envInt("WRITE_TIMEOUT_SEC", 60)) * time.Second,
+		IdleTimeout:  time.Duration(envInt("IDLE_TIMEOUT_SEC", 120)) * time.Second,
+	}
+}
+
+func env(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// ListenAddr 保证端口字符串可直接用于 http.Server.Addr。
+func (c Config) ListenAddr() string {
+	if strings.HasPrefix(c.Addr, ":") || strings.Contains(c.Addr, ":") {
+		return c.Addr
+	}
+	return ":" + c.Addr
+}
+
+// CORSHeaders 对浏览器端（Flutter Web / 管理后台）设置跨域头。
+func (c Config) CORSHeaders(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", c.CORSOrigin)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Token, X-Device-Token, Authorization")
+	w.Header().Set("Access-Control-Max-Age", "86400")
+}
