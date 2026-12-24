@@ -1,10 +1,7 @@
 package store
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
+	"context"
 	"sort"
 	"sync"
 	"time"
@@ -12,85 +9,71 @@ import (
 	"github.com/YJMQN/keepHealth-server/internal/model"
 )
 
-// State 落盘快照。使用 JSON 原子写入，便于零依赖部署与数据检查；
-// 生产环境可在同一 Store 接口下替换为 SQLite / PostgreSQL。
-type State struct {
-	Devices  map[string]model.Device  `json:"devices"`
-	Commands map[string]model.Command `json:"commands"`
-	Events   []model.Event            `json:"events"`
-	Messages []model.Message          `json:"messages"`
-	Alerts   []model.Alert            `json:"alerts"`
+// Repository 是服务层依赖的持久化抽象。生产实现为 PostgreSQL（postgres.go），
+// 单元测试与离线模拟使用 MemoryStore。
+type Repository interface {
+	RegisterDevice(d model.Device) (model.Device, error)
+	GetDevice(id string) (model.Device, bool)
+	GetDeviceByToken(token string) (model.Device, bool)
+	ListDevices(familyID string) []model.Device
+	UpdateDevice(id string, patch map[string]interface{}) (model.Device, bool, error)
+	SetOnline(id string, online bool)
+	DeleteDevice(id string) bool
+	RotateToken(id string) (string, bool)
+
+	AddCommand(c model.Command) (model.Command, error)
+	GetCommand(id string) (model.Command, bool)
+	UpdateCommand(id string, mutate func(*model.Command)) (model.Command, bool, error)
+	ListCommands(familyID, deviceID, status string, limit int) []model.Command
+
+	AddEvent(e model.Event) (model.Event, error)
+	ListEvents(familyID, deviceID, metric string, limit int) []model.Event
+
+	AddMessage(m model.Message) (model.Message, error)
+	ListMessages(familyID string, limit int) []model.Message
+	MarkMessageRead(id string) bool
+
+	AddAlert(a model.Alert) (model.Alert, error)
+	ListAlerts(familyID, status string, limit int) []model.Alert
+	ResolveAlert(id string) (model.Alert, bool)
+
+	Ping(ctx context.Context) error
+	Close() error
 }
 
-// Store 并发安全的内存 + 磁盘存储。
-type Store struct {
+// State 内存快照（仅用于测试与离线模拟）。
+type State struct {
+	Devices  map[string]model.Device
+	Commands map[string]model.Command
+	Events   []model.Event
+	Messages []model.Message
+	Alerts   []model.Alert
+}
+
+// MemoryStore 并发安全的内存实现，不落盘。
+type MemoryStore struct {
 	mu    sync.RWMutex
-	path  string
 	state State
 }
 
-func Open(dataDir string) (*Store, error) {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
-	}
-	s := &Store{
-		path: filepath.Join(dataDir, "state.json"),
+var _ Repository = (*MemoryStore)(nil)
+
+func NewMemory() *MemoryStore {
+	return &MemoryStore{
 		state: State{
 			Devices:  map[string]model.Device{},
 			Commands: map[string]model.Command{},
-			Events:   []model.Event{},
-			Messages: []model.Message{},
-			Alerts:   []model.Alert{},
 		},
 	}
-	if b, err := os.ReadFile(s.path); err == nil {
-		if err := json.Unmarshal(b, &s.state); err != nil {
-			return nil, fmt.Errorf("corrupt state file %s: %w", s.path, err)
-		}
-		if s.state.Devices == nil {
-			s.state.Devices = map[string]model.Device{}
-		}
-		if s.state.Commands == nil {
-			s.state.Commands = map[string]model.Command{}
-		}
-		// 重启后所有设备均视为离线，等待重新握手。
-		for id, d := range s.state.Devices {
-			d.Online = false
-			s.state.Devices[id] = d
-		}
-		for id, c := range s.state.Commands {
-			if c.Status == "delivered" {
-				c.Status = "pending"
-				s.state.Commands[id] = c
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	return s, nil
 }
 
-func (s *Store) flushLocked() error {
-	b, err := json.MarshalIndent(s.state, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
-}
+func (s *MemoryStore) Ping(context.Context) error { return nil }
 
-func (s *Store) save() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.flushLocked()
-}
+func (s *MemoryStore) Close() error { return nil }
 
 // ---------------- Devices ----------------
 
-func (s *Store) RegisterDevice(d model.Device) (model.Device, error) {
+func (s *MemoryStore) RegisterDevice(d model.Device) (model.Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -116,18 +99,17 @@ func (s *Store) RegisterDevice(d model.Device) (model.Device, error) {
 	d.CreatedAt = now
 	d.LastSeen = now
 	s.state.Devices[d.ID] = d
-	err := s.flushLocked()
-	return d, err
+	return d, nil
 }
 
-func (s *Store) GetDevice(id string) (model.Device, bool) {
+func (s *MemoryStore) GetDevice(id string) (model.Device, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.state.Devices[id]
 	return d, ok
 }
 
-func (s *Store) GetDeviceByToken(token string) (model.Device, bool) {
+func (s *MemoryStore) GetDeviceByToken(token string) (model.Device, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if token == "" {
@@ -141,7 +123,7 @@ func (s *Store) GetDeviceByToken(token string) (model.Device, bool) {
 	return model.Device{}, false
 }
 
-func (s *Store) ListDevices(familyID string) []model.Device {
+func (s *MemoryStore) ListDevices(familyID string) []model.Device {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]model.Device, 0, len(s.state.Devices))
@@ -156,7 +138,7 @@ func (s *Store) ListDevices(familyID string) []model.Device {
 	return out
 }
 
-func (s *Store) UpdateDevice(id string, patch map[string]interface{}) (model.Device, bool, error) {
+func (s *MemoryStore) UpdateDevice(id string, patch map[string]interface{}) (model.Device, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.state.Devices[id]
@@ -179,11 +161,10 @@ func (s *Store) UpdateDevice(id string, patch map[string]interface{}) (model.Dev
 		d.Online = v
 	}
 	s.state.Devices[id] = d
-	err := s.flushLocked()
-	return d, true, err
+	return d, true, nil
 }
 
-func (s *Store) SetOnline(id string, online bool) {
+func (s *MemoryStore) SetOnline(id string, online bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.state.Devices[id]
@@ -195,21 +176,19 @@ func (s *Store) SetOnline(id string, online bool) {
 		d.LastSeen = time.Now().UTC()
 	}
 	s.state.Devices[id] = d
-	_ = s.flushLocked()
 }
 
-func (s *Store) DeleteDevice(id string) bool {
+func (s *MemoryStore) DeleteDevice(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.state.Devices[id]; !ok {
 		return false
 	}
 	delete(s.state.Devices, id)
-	_ = s.flushLocked()
 	return true
 }
 
-func (s *Store) RotateToken(id string) (string, bool) {
+func (s *MemoryStore) RotateToken(id string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.state.Devices[id]
@@ -218,13 +197,12 @@ func (s *Store) RotateToken(id string) (string, bool) {
 	}
 	d.Token = model.NewToken()
 	s.state.Devices[id] = d
-	_ = s.flushLocked()
 	return d.Token, true
 }
 
 // ---------------- Commands ----------------
 
-func (s *Store) AddCommand(c model.Command) (model.Command, error) {
+func (s *MemoryStore) AddCommand(c model.Command) (model.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.ID == "" {
@@ -237,18 +215,17 @@ func (s *Store) AddCommand(c model.Command) (model.Command, error) {
 		c.Status = "pending"
 	}
 	s.state.Commands[c.ID] = c
-	err := s.flushLocked()
-	return c, err
+	return c, nil
 }
 
-func (s *Store) GetCommand(id string) (model.Command, bool) {
+func (s *MemoryStore) GetCommand(id string) (model.Command, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.state.Commands[id]
 	return c, ok
 }
 
-func (s *Store) UpdateCommand(id string, mutate func(*model.Command)) (model.Command, bool, error) {
+func (s *MemoryStore) UpdateCommand(id string, mutate func(*model.Command)) (model.Command, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.state.Commands[id]
@@ -257,11 +234,10 @@ func (s *Store) UpdateCommand(id string, mutate func(*model.Command)) (model.Com
 	}
 	mutate(&c)
 	s.state.Commands[id] = c
-	err := s.flushLocked()
-	return c, true, err
+	return c, true, nil
 }
 
-func (s *Store) ListCommands(familyID, deviceID, status string, limit int) []model.Command {
+func (s *MemoryStore) ListCommands(familyID, deviceID, status string, limit int) []model.Command {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := []model.Command{}
@@ -283,7 +259,7 @@ func (s *Store) ListCommands(familyID, deviceID, status string, limit int) []mod
 
 // ---------------- Events / Messages / Alerts ----------------
 
-func (s *Store) AddEvent(e model.Event) (model.Event, error) {
+func (s *MemoryStore) AddEvent(e model.Event) (model.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e.ID == "" {
@@ -293,14 +269,10 @@ func (s *Store) AddEvent(e model.Event) (model.Event, error) {
 		e.Time = time.Now().UTC()
 	}
 	s.state.Events = append([]model.Event{e}, s.state.Events...)
-	if len(s.state.Events) > 2000 {
-		s.state.Events = s.state.Events[:2000]
-	}
-	err := s.flushLocked()
-	return e, err
+	return e, nil
 }
 
-func (s *Store) ListEvents(familyID, deviceID, metric string, limit int) []model.Event {
+func (s *MemoryStore) ListEvents(familyID, deviceID, metric string, limit int) []model.Event {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := []model.Event{}
@@ -319,7 +291,7 @@ func (s *Store) ListEvents(familyID, deviceID, metric string, limit int) []model
 	return truncate(out, limit)
 }
 
-func (s *Store) AddMessage(m model.Message) (model.Message, error) {
+func (s *MemoryStore) AddMessage(m model.Message) (model.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if m.ID == "" {
@@ -329,14 +301,10 @@ func (s *Store) AddMessage(m model.Message) (model.Message, error) {
 		m.CreatedAt = time.Now().UTC()
 	}
 	s.state.Messages = append([]model.Message{m}, s.state.Messages...)
-	if len(s.state.Messages) > 1000 {
-		s.state.Messages = s.state.Messages[:1000]
-	}
-	err := s.flushLocked()
-	return m, err
+	return m, nil
 }
 
-func (s *Store) ListMessages(familyID string, limit int) []model.Message {
+func (s *MemoryStore) ListMessages(familyID string, limit int) []model.Message {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := []model.Message{}
@@ -348,20 +316,19 @@ func (s *Store) ListMessages(familyID string, limit int) []model.Message {
 	return truncate(out, limit)
 }
 
-func (s *Store) MarkMessageRead(id string) bool {
+func (s *MemoryStore) MarkMessageRead(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.Messages {
 		if s.state.Messages[i].ID == id {
 			s.state.Messages[i].Read = true
-			_ = s.flushLocked()
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Store) AddAlert(a model.Alert) (model.Alert, error) {
+func (s *MemoryStore) AddAlert(a model.Alert) (model.Alert, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if a.ID == "" {
@@ -374,14 +341,10 @@ func (s *Store) AddAlert(a model.Alert) (model.Alert, error) {
 		a.Status = "open"
 	}
 	s.state.Alerts = append([]model.Alert{a}, s.state.Alerts...)
-	if len(s.state.Alerts) > 1000 {
-		s.state.Alerts = s.state.Alerts[:1000]
-	}
-	err := s.flushLocked()
-	return a, err
+	return a, nil
 }
 
-func (s *Store) ListAlerts(familyID, status string, limit int) []model.Alert {
+func (s *MemoryStore) ListAlerts(familyID, status string, limit int) []model.Alert {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := []model.Alert{}
@@ -397,7 +360,7 @@ func (s *Store) ListAlerts(familyID, status string, limit int) []model.Alert {
 	return truncate(out, limit)
 }
 
-func (s *Store) ResolveAlert(id string) (model.Alert, bool) {
+func (s *MemoryStore) ResolveAlert(id string) (model.Alert, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -405,14 +368,13 @@ func (s *Store) ResolveAlert(id string) (model.Alert, bool) {
 		if s.state.Alerts[i].ID == id {
 			s.state.Alerts[i].Status = "resolved"
 			s.state.Alerts[i].ResolvedAt = &now
-			_ = s.flushLocked()
 			return s.state.Alerts[i], true
 		}
 	}
 	return model.Alert{}, false
 }
 
-func (s *Store) Snapshot() State {
+func (s *MemoryStore) Snapshot() State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.state

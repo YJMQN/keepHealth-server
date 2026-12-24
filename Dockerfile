@@ -11,6 +11,5 @@ WORKDIR /app
 COPY --from=builder /out/server ./server
 USER kangban
 EXPOSE 8081
-ENV PORT=:8081 DATA_DIR=/app/data
-VOLUME ["/app/data"]
+ENV PORT=:8081
 ENTRYPOINT ["./server"]

@@ -19,10 +19,17 @@ import (
 
 func main() {
 	cfg := config.Load()
-	st, err := store.Open(cfg.DataDir)
+	st, err := store.OpenPostgres(cfg.DatabaseURL, cfg.DBMaxOpenConns, cfg.DBMaxIdleConns,
+		cfg.DBConnMaxLifetime, cfg.DBConnectTimeout)
 	if err != nil {
-		log.Fatalf("open store: %v", err)
+		log.Fatalf("open postgres store: %v", err)
 	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			log.Printf("close postgres: %v", err)
+		}
+	}()
+
 	h := hub.New()
 	var n notify.Notifier = notify.LogNotifier{}
 	if cfg.PushWebhook != "" {
@@ -40,7 +47,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("keepHealth-server listening on %s (data=%s, push=%t)", srv.Addr, cfg.DataDir, cfg.PushWebhook != "")
+		log.Printf("keepHealth-server listening on %s (postgres=enabled, push=%t)", srv.Addr, cfg.PushWebhook != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}

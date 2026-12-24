@@ -8,32 +8,40 @@ import (
 	"time"
 )
 
-// Config 服务端运行配置，全部通过环境变量注入，零外部依赖。
+// Config 服务端运行配置，全部通过环境变量注入，持久化使用 PostgreSQL。
 type Config struct {
-	Addr         string
-	DataDir      string
-	APIToken     string
-	CORSOrigin   string
-	PushWebhook  string
-	PushToken    string
-	PingInterval time.Duration
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
-	IdleTimeout  time.Duration
+	Addr              string
+	DatabaseURL       string
+	DBMaxOpenConns    int
+	DBMaxIdleConns    int
+	DBConnMaxLifetime time.Duration
+	DBConnectTimeout  time.Duration
+	APIToken          string
+	CORSOrigin        string
+	PushWebhook       string
+	PushToken         string
+	PingInterval      time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
 }
 
 func Load() Config {
 	return Config{
-		Addr:         env("PORT", ":8081"),
-		DataDir:      env("DATA_DIR", "./data"),
-		APIToken:     env("API_TOKEN", "kangban-demo-token"),
-		CORSOrigin:   env("CORS_ORIGIN", "*"),
-		PushWebhook:  env("PUSH_WEBHOOK_URL", ""),
-		PushToken:    env("PUSH_WEBHOOK_TOKEN", ""),
-		PingInterval: time.Duration(envInt("PING_INTERVAL_SEC", 25)) * time.Second,
-		ReadTimeout:  time.Duration(envInt("READ_TIMEOUT_SEC", 15)) * time.Second,
-		WriteTimeout: time.Duration(envInt("WRITE_TIMEOUT_SEC", 60)) * time.Second,
-		IdleTimeout:  time.Duration(envInt("IDLE_TIMEOUT_SEC", 120)) * time.Second,
+		Addr:              env("PORT", ":8081"),
+		DatabaseURL:       env("DATABASE_URL", "postgres://kangban:kangban@localhost:5432/keephealth?sslmode=disable"),
+		DBMaxOpenConns:    envInt("DB_MAX_OPEN_CONNS", 20),
+		DBMaxIdleConns:    envInt("DB_MAX_IDLE_CONNS", 5),
+		DBConnMaxLifetime: time.Duration(envInt("DB_CONN_MAX_LIFETIME_SEC", 1800)) * time.Second,
+		DBConnectTimeout:  time.Duration(envInt("DB_CONNECT_TIMEOUT_SEC", 10)) * time.Second,
+		APIToken:          env("API_TOKEN", "kangban-demo-token"),
+		CORSOrigin:        env("CORS_ORIGIN", "*"),
+		PushWebhook:       env("PUSH_WEBHOOK_URL", ""),
+		PushToken:         env("PUSH_WEBHOOK_TOKEN", ""),
+		PingInterval:      time.Duration(envInt("PING_INTERVAL_SEC", 25)) * time.Second,
+		ReadTimeout:       time.Duration(envInt("READ_TIMEOUT_SEC", 15)) * time.Second,
+		WriteTimeout:      time.Duration(envInt("WRITE_TIMEOUT_SEC", 60)) * time.Second,
+		IdleTimeout:       time.Duration(envInt("IDLE_TIMEOUT_SEC", 120)) * time.Second,
 	}
 }
 

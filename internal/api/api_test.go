@@ -36,12 +36,9 @@ func (c *captureNotifier) count() int {
 	return len(c.alerts)
 }
 
-func newTestServer(t *testing.T) (*Server, *store.Store, *captureNotifier) {
+func newTestServer(t *testing.T) (*Server, store.Repository, *captureNotifier) {
 	t.Helper()
-	st, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := store.NewMemory()
 	cap := &captureNotifier{}
 	cfg := config.Config{APIToken: "test-token", CORSOrigin: "*", PingInterval: 10 * time.Second}
 	return New(cfg, st, hub.New(), cap), st, cap

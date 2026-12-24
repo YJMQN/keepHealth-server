@@ -2,6 +2,10 @@
 
 与 [keepHealth-lot](https://github.com/YJMQN/keepHealth-lot)（鸿蒙手表/手环 + Dart 终端模块）及 [keepHealth](https://github.com/YJMQN/keepHealth)（Flutter 手机端）共用的远端协议。
 
+## 持久化
+
+所有数据持久化于 PostgreSQL（服务启动时自动执行幂等迁移），按 `familyId` 隔离；设备、指令、遥测、留言、告警分别对应 `devices`、`commands`、`events`、`messages`、`alerts` 表。重启后设备在线状态自动清空，未回执的 `delivered` 指令重新排队等待补发。
+
 ## 认证
 
 | 场景 | 请求头 / 参数 | 说明 |
@@ -15,7 +19,7 @@
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /healthz` | 健康检查，返回在线 WebSocket 连接数 |
+| `GET /healthz` | 健康检查，返回在线 WebSocket 连接数与 PostgreSQL 连通状态（运行期数据库异常时 `503`） |
 | `GET /api/v1/protocol` | 返回合法意图列表与 WS 信封类型，供客户端自检 |
 | `POST /api/v1/auth/device` | 注册/绑定终端，入参 `{familyId,name,model,platform}`，返回 `{device,token}` |
 | `GET /api/v1/devices?familyId=` | 设备列表（不返回令牌） |

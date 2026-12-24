@@ -21,13 +21,13 @@ import (
 
 type Server struct {
 	cfg      config.Config
-	store    *store.Store
+	store    store.Repository
 	hub      *hub.Hub
 	notifier notify.Notifier
 	upgrader websocket.Upgrader
 }
 
-func New(cfg config.Config, st *store.Store, h *hub.Hub, n notify.Notifier) *Server {
+func New(cfg config.Config, st store.Repository, h *hub.Hub, n notify.Notifier) *Server {
 	return &Server{
 		cfg:      cfg,
 		store:    st,
@@ -129,10 +129,21 @@ func queryInt(r *http.Request, key string, def int) int {
 	return def
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":      "ok",
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	dbState := "ok"
+	status := http.StatusOK
+	overall := "ok"
+	if err := s.store.Ping(ctx); err != nil {
+		dbState = err.Error()
+		status = http.StatusServiceUnavailable
+		overall = "degraded"
+	}
+	writeJSON(w, status, map[string]interface{}{
+		"status":      overall,
 		"service":     "keepHealth-server",
+		"database":    dbState,
 		"time":        time.Now().UTC(),
 		"connections": s.hub.Count(),
 	})

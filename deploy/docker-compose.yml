@@ -1,19 +1,41 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: keephealth-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-kangban}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-kangban}"
+      POSTGRES_DB: "${POSTGRES_DB:-keephealth}"
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - keephealth_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kangban} -d ${POSTGRES_DB:-keephealth}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   keephealth-server:
     build: ..
     container_name: keephealth-server
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "8081:8081"
     environment:
       PORT: ":8081"
-      DATA_DIR: "/app/data"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-kangban}:${POSTGRES_PASSWORD:-kangban}@postgres:5432/${POSTGRES_DB:-keephealth}?sslmode=disable"
+      DB_MAX_OPEN_CONNS: "${DB_MAX_OPEN_CONNS:-20}"
+      DB_MAX_IDLE_CONNS: "${DB_MAX_IDLE_CONNS:-5}"
       API_TOKEN: "${API_TOKEN:-change-me-please}"
       CORS_ORIGIN: "${CORS_ORIGIN:-*}"
       PUSH_WEBHOOK_URL: "${PUSH_WEBHOOK_URL:-}"
       PUSH_WEBHOOK_TOKEN: "${PUSH_WEBHOOK_TOKEN:-}"
-    volumes:
-      - keephealth_data:/app/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/healthz"]
       interval: 30s
@@ -21,4 +43,4 @@ services:
       retries: 3
 
 volumes:
-  keephealth_data:
+  keephealth_pgdata:
