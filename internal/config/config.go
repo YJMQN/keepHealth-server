@@ -94,6 +94,7 @@ func (c Config) ListenAddr() string {
 func (c Config) CORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", c.CORSOrigin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Token, X-Device-Token, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers",
+		"Content-Type, X-API-Token, X-Device-Token, Authorization, Idempotency-Key, X-Urgent, X-Request-ID")
 	w.Header().Set("Access-Control-Max-Age", "86400")
 }

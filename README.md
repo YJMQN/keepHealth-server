@@ -40,16 +40,15 @@ cd deploy && cp .env.example .env && docker compose up -d --build
 | `DB_MAX_OPEN_CONNS` | `20` | 最大打开连接数 |
 | `DB_MAX_IDLE_CONNS` | `5` | 最大空闲连接数 |
 | `DB_CONN_MAX_LIFETIME_SEC` | `1800` | 连接最大存活秒数 |
-| `DB_CONNECT_TIMEOUT_SEC` | `10` | 启动连接超时秒数 |
+| `DB_CONNECT_TIMEOUT_SEC` / `DB_RETRY_BACKOFF_MS` | `30` / `200` | 启动等待数据库就绪与瞬时故障退避重试 |
 | `API_TOKEN` | `kangban-demo-token` | 手机端/后台访问令牌（生产必改） |
-| `CORS_ORIGIN` | `*` | 浏览器跨域来源 |
+| `CORS_ORIGIN` | `*` | 浏览器跨域来源（允许 `Idempotency-Key`、`X-Urgent`、`X-Request-ID` 等协议头） |
 | `PUSH_WEBHOOK_URL` | 空 | 告警推送网桥地址；为空时仅写日志 |
 | `PUSH_WEBHOOK_TOKEN` | 空 | 推送网桥 Bearer 令牌 |
 | `PING_INTERVAL_SEC` | `25` | WebSocket 心跳间隔 |
 | `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `20` / `40` | 按调用方身份限流（紧急指令 `X-Urgent: 1` 直通） |
 | `MAX_BODY_BYTES` | `1048576` | 请求体上限 |
 | `COMMAND_TTL_SEC` / `CLEANUP_INTERVAL_SEC` | `86400` / `300` | 离线指令过期时间与清理周期 |
-| `DB_CONNECT_TIMEOUT_SEC` / `DB_RETRY_BACKOFF_MS` | `30` / `200` | 启动等待数据库就绪与瞬时故障退避重试 |
 
 ## 可观测性与健壮性
 
@@ -75,8 +74,12 @@ cd deploy && cp .env.example .env && docker compose up -d --build
 
 ```bash
 go vet ./...
+go build ./...
 go test ./... -count=1 -race                          # 单元测试（内存 Store）
 TEST_DATABASE_URL='postgres://...' make test-integration  # PostgreSQL 真实集成测试
+
+# 三仓一键验证（与另外两个仓库同目录时可用；设置 TEST_DATABASE_URL 则额外执行集成测试）
+bash scripts/verify_all.sh
 ```
 
 已覆盖：认证与令牌轮换、设备生命周期、指令下发与回执、遥测与 SOS/跌倒告警、远程留言转 TTS、WebSocket 实时收发与离线补发、家庭隔离广播、限流与请求追踪、幂等去重、告警撤回、TTL 过期、Prometheus 指标、重试与跨家庭权限隔离；集成测试额外覆盖 PostgreSQL 迁移幂等、JSONB 载荷、事务更新、重启恢复与家庭隔离。
