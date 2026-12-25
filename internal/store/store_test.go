@@ -63,3 +63,22 @@ func TestDeviceTokenRotateAndHistory(t *testing.T) {
 		t.Fatal("resolve alert failed")
 	}
 }
+
+func TestExpireCommands(t *testing.T) {
+	s := NewMemory()
+	now := time.Now().UTC()
+	_, err := s.AddCommand(model.Command{FamilyID: "f1", Intent: model.IntentCheckIn, CreatedAt: now.Add(-48 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.AddCommand(model.Command{FamilyID: "f1", Intent: model.IntentSOS, CreatedAt: now.Add(-time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := s.ExpireCommands(now.Add(-24 * time.Hour)); n != 1 {
+		t.Fatalf("expected 1 expired command, got %d", n)
+	}
+	if len(s.ListCommands("f1", "", "pending", 10)) != 1 || len(s.ListCommands("f1", "", "expired", 10)) != 1 {
+		t.Fatal("expired command status query failed")
+	}
+}

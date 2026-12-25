@@ -11,6 +11,8 @@
 | 场景 | 请求头 / 参数 | 说明 |
 |---|---|---|
 | 手机端 / 后台 / 医生端 | `X-API-Token: <API_TOKEN>` | 环境变量 `API_TOKEN`，支持 `Authorization: Bearer <token>` |
+| 幂等去重 | `Idempotency-Key: <key>` | 指令与遥测重放去重，重复请求返回 `200` 与 `deduplicated: true` |
+| 紧急直通 | `X-Urgent: 1` | 紧急呼救请求绕过速率限制 |
 | 物联网终端（设备身份） | `X-Device-Token: <deviceToken>` | 注册设备时下发，可在 `/api/v1/devices/rotate-token` 轮换 |
 | WebSocket 设备连接 | `?token=<deviceToken>` | 自动绑定 `familyId`、`deviceId` |
 | WebSocket 手机端连接 | `?apiToken=<API_TOKEN>&role=child&familyId=...` | role 支持 `elder/child/doctor/iot` |
@@ -20,6 +22,7 @@
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /healthz` | 健康检查，返回在线 WebSocket 连接数与 PostgreSQL 连通状态（运行期数据库异常时 `503`） |
+| `GET /metrics` | Prometheus 文本指标（请求/限流/WS/指令/遥测/告警/数据库） |
 | `GET /api/v1/protocol` | 返回合法意图列表与 WS 信封类型，供客户端自检 |
 | `POST /api/v1/auth/device` | 注册/绑定终端，入参 `{familyId,name,model,platform}`，返回 `{device,token}` |
 | `GET /api/v1/devices?familyId=` | 设备列表（不返回令牌） |
@@ -47,6 +50,8 @@
 ```json
 {"type":"command","payload":{"id":"cmd-...","intent":"sos","source":"hardware","text":"一键呼救","status":"delivered"},"ts":"2026-12-24T10:00:00Z"}
 ```
+
+> WebSocket 手机端连接必须携带 `familyId` 与合法 `role`（`elder/child/doctor/iot`），设备令牌自动绑定所属家庭，跨家庭遥测与回执会被拒绝。
 
 支持类型：`hello`（握手与离线指令补发）、`command`（下发指令）、`ack`（执行回执）、`telemetry`（终端上报）、`message`（留言）、`alert`（告警）、`ping`/`pong`（心跳）、`error`。
 

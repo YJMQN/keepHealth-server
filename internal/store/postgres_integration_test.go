@@ -17,7 +17,7 @@ func openTestPostgres(t *testing.T, clean bool) *PostgresStore {
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL 未设置，跳过 PostgreSQL 集成测试")
 	}
-	st, err := OpenPostgres(dsn, 10, 2, 30*time.Minute, 10*time.Second)
+	st, err := OpenPostgres(dsn, 10, 2, 30*time.Minute, 10*time.Second, 200*time.Millisecond)
 	if err != nil {
 		t.Fatalf("OpenPostgres: %v", err)
 	}
@@ -108,6 +108,56 @@ func TestPostgresFullLifecycle(t *testing.T) {
 		t.Fatal("resolved alert query failed")
 	}
 
+	// 幂等键与数据库唯一约束
+	c1, err := st.AddCommand(model.Command{FamilyID: "fam-2", DeviceID: d2.ID,
+		Intent: model.IntentCheckIn, IdempotencyKey: "idem-cmd-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddCommand(model.Command{FamilyID: "fam-2", DeviceID: d2.ID,
+		Intent: model.IntentCheckIn, IdempotencyKey: "idem-cmd-1"}); err == nil {
+		t.Fatal("duplicate command idempotency key should be rejected by unique index")
+	}
+	if got, ok := st.GetCommandByIdempotencyKey("fam-2", "idem-cmd-1"); !ok || got.ID != c1.ID {
+		t.Fatal("lookup command by idempotency key failed")
+	}
+	if _, err := st.AddEvent(model.Event{FamilyID: "fam-2", Kind: "checkin", IdempotencyKey: "idem-evt-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddEvent(model.Event{FamilyID: "fam-2", Kind: "checkin", IdempotencyKey: "idem-evt-1"}); err == nil {
+		t.Fatal("duplicate event idempotency key should be rejected")
+	}
+	if _, ok := st.GetEventByIdempotencyKey("fam-2", "idem-evt-1"); !ok {
+		t.Fatal("lookup event by idempotency key failed")
+	}
+	// CHECK 约束：非法状态写入应失败
+	if _, err := st.AddCommand(model.Command{FamilyID: "fam-2", Intent: model.IntentCheckIn, Status: "bogus"}); err == nil {
+		t.Fatal("invalid command status should be rejected by CHECK constraint")
+	}
+	// 告警分级与批量解除
+	if _, err := st.AddAlert(model.Alert{FamilyID: "fam-2", Type: "sos", Message: "测试 SOS"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := st.ResolveOpenAlerts("fam-2", "sos", "cancelSos"); n != 1 {
+		t.Fatalf("expected 1 resolved sos alert, got %d", n)
+	}
+	if got := st.ListAlerts("fam-2", "resolved", 10); len(got) != 2 || got[0].ResolvedBy != "cancelSos" {
+		t.Fatalf("unexpected resolved alert: %+v", got)
+	}
+
+	// 指令 TTL 过期
+	_, err = st.AddCommand(model.Command{FamilyID: "fam-2", Intent: model.IntentCheckIn,
+		CreatedAt: time.Now().UTC().Add(-48 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := st.ExpireCommands(time.Now().UTC().Add(-24 * time.Hour)); n < 1 {
+		t.Fatalf("expected at least 1 expired command, got %d", n)
+	}
+	if len(st.ListCommands("fam-2", "", "expired", 10)) < 1 {
+		t.Fatal("expired command query failed")
+	}
+
 	// 重启恢复：设备离线、已投递指令重新排队
 	st.SetOnline(d2.ID, true)
 	if _, err := st.AddCommand(model.Command{FamilyID: "fam-2", DeviceID: d2.ID, Intent: model.IntentSOS, Status: "delivered"}); err != nil {
@@ -118,8 +168,15 @@ func TestPostgresFullLifecycle(t *testing.T) {
 	if !ok || got.Online {
 		t.Fatalf("device should be offline after restart: %+v", got)
 	}
-	if pending := st2.ListCommands("fam-2", d2.ID, "pending", 10); len(pending) != 1 {
-		t.Fatalf("delivered command should be re-queued: %+v", pending)
+	pending := st2.ListCommands("fam-2", d2.ID, "pending", 10)
+	foundSOS := false
+	for _, cmd := range pending {
+		if cmd.Intent == model.IntentSOS {
+			foundSOS = true
+		}
+	}
+	if !foundSOS {
+		t.Fatalf("delivered SOS command should be re-queued: %+v", pending)
 	}
 	if !st2.DeleteDevice(d2.ID) {
 		t.Fatal("delete device failed")

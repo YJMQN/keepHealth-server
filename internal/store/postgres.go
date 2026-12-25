@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -27,7 +28,7 @@ type PostgresStore struct {
 var _ Repository = (*PostgresStore)(nil)
 
 // OpenPostgres 连接 PostgreSQL、执行幂等迁移并恢复服务重启前的运行状态。
-func OpenPostgres(dsn string, maxOpen, maxIdle int, connLifetime, connectTimeout time.Duration) (*PostgresStore, error) {
+func OpenPostgres(dsn string, maxOpen, maxIdle int, connLifetime, connectTimeout, backoff time.Duration) (*PostgresStore, error) {
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
@@ -38,7 +39,11 @@ func OpenPostgres(dsn string, maxOpen, maxIdle int, connLifetime, connectTimeout
 
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
+	if err := RetryTransient(ctx, 0, backoff, func() error {
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
+		defer attemptCancel()
+		return db.PingContext(attemptCtx)
+	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
@@ -52,6 +57,52 @@ func OpenPostgres(dsn string, maxOpen, maxIdle int, connLifetime, connectTimeout
 		return nil, fmt.Errorf("recover postgres state: %w", err)
 	}
 	return s, nil
+}
+
+// IsTransientDBError 判断数据库错误是否可通过重试恢复。
+func IsTransientDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"connection refused", "connection reset", "broken pipe", "bad connection",
+		"i/o timeout", "context deadline exceeded", "server closed the connection",
+		"temporary failure", "could not connect", "connection timed out",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
+// RetryTransient 对瞬时数据库错误进行指数退避重试；maxAttempts<=0 表示持续重试直到 ctx 超时。
+func RetryTransient(ctx context.Context, maxAttempts int, baseDelay time.Duration, fn func() error) error {
+	if baseDelay <= 0 {
+		baseDelay = 200 * time.Millisecond
+	}
+	delay := baseDelay
+	for attempt := 1; ; attempt++ {
+		err := fn()
+		if err == nil || !IsTransientDBError(err) {
+			return err
+		}
+		if maxAttempts > 0 && attempt >= maxAttempts {
+			return err
+		}
+		if delay > 2*time.Second {
+			delay = 2 * time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("retry aborted: %w (last error: %v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+		delay *= 2
+	}
 }
 
 func (s *PostgresStore) migrate(ctx context.Context) error {
@@ -115,6 +166,18 @@ func (s *PostgresStore) recover(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE commands SET status = 'pending', delivered_at = NULL WHERE status = 'delivered'`)
 	return err
+}
+
+func (s *PostgresStore) ExpireCommands(olderThan time.Time) int {
+	res, err := s.db.Exec(
+		`UPDATE commands SET status = 'expired', updated_at = NOW() WHERE status = 'pending' AND created_at < $1`,
+		olderThan)
+	if err != nil {
+		logStoreErr("expire commands", err)
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return int(n)
 }
 
 func (s *PostgresStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
@@ -297,13 +360,13 @@ func (s *PostgresStore) RotateToken(id string) (string, bool) {
 
 // ---------------- Commands ----------------
 
-const commandColumns = `id, family_id, device_id, intent, source, text, payload, status, reply_text, created_at, delivered_at, acked_at`
+const commandColumns = `id, family_id, device_id, intent, source, text, payload, status, reply_text, created_at, updated_at, delivered_at, acked_at, COALESCE(idempotency_key, '') AS idempotency_key`
 
 func scanCommand(row interface{ Scan(...interface{}) error }) (model.Command, error) {
 	var c model.Command
 	var payload []byte
 	err := row.Scan(&c.ID, &c.FamilyID, &c.DeviceID, &c.Intent, &c.Source, &c.Text,
-		&payload, &c.Status, &c.ReplyText, &c.CreatedAt, &c.DeliveredAt, &c.AckedAt)
+		&payload, &c.Status, &c.ReplyText, &c.CreatedAt, &c.UpdatedAt, &c.DeliveredAt, &c.AckedAt, &c.IdempotencyKey)
 	if err != nil {
 		return c, err
 	}
@@ -331,11 +394,31 @@ func (s *PostgresStore) AddCommand(c model.Command) (model.Command, error) {
 		payload = []byte("{}")
 	}
 	_, err = s.db.Exec(`
-		INSERT INTO commands (id, family_id, device_id, intent, source, text, payload, status, reply_text, created_at, delivered_at, acked_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		INSERT INTO commands (id, family_id, device_id, intent, source, text, payload, status, reply_text, created_at, updated_at, delivered_at, acked_at, idempotency_key)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		c.ID, c.FamilyID, c.DeviceID, c.Intent, c.Source, c.Text, payload,
-		c.Status, c.ReplyText, c.CreatedAt, c.DeliveredAt, c.AckedAt)
+		c.Status, c.ReplyText, c.CreatedAt, c.CreatedAt, c.DeliveredAt, c.AckedAt, nullIfEmpty(c.IdempotencyKey))
 	return c, err
+}
+
+func (s *PostgresStore) GetCommandByIdempotencyKey(familyID, key string) (model.Command, bool) {
+	if key == "" {
+		return model.Command{}, false
+	}
+	q := `SELECT ` + commandColumns + ` FROM commands WHERE idempotency_key = $1`
+	args := []interface{}{key}
+	if familyID != "" {
+		q += ` AND family_id = $2`
+		args = append(args, familyID)
+	}
+	c, err := scanCommand(s.db.QueryRow(q, args...))
+	if err != nil {
+		if err != sql.ErrNoRows {
+			logStoreErr("get command by idempotency key", err)
+		}
+		return model.Command{}, false
+	}
+	return c, true
 }
 
 func (s *PostgresStore) GetCommand(id string) (model.Command, bool) {
@@ -370,7 +453,7 @@ func (s *PostgresStore) UpdateCommand(id string, mutate func(*model.Command)) (m
 	if string(payload) == "null" {
 		payload = []byte("{}")
 	}
-	_, err = tx.Exec(`UPDATE commands SET status=$2, reply_text=$3, payload=$4, delivered_at=$5, acked_at=$6 WHERE id=$1`,
+	_, err = tx.Exec(`UPDATE commands SET status=$2, reply_text=$3, payload=$4, delivered_at=$5, acked_at=$6, updated_at=NOW() WHERE id=$1`,
 		c.ID, c.Status, c.ReplyText, payload, c.DeliveredAt, c.AckedAt)
 	if err != nil {
 		return model.Command{}, false, err
@@ -421,12 +504,12 @@ func (s *PostgresStore) ListCommands(familyID, deviceID, status string, limit in
 
 // ---------------- Events ----------------
 
-const eventColumns = `id, family_id, device_id, kind, metric, value, value2, unit, note, source, recorded_at`
+const eventColumns = `id, family_id, device_id, kind, metric, value, value2, unit, note, source, recorded_at, COALESCE(idempotency_key, '') AS idempotency_key`
 
 func scanEvent(row interface{ Scan(...interface{}) error }) (model.Event, error) {
 	var e model.Event
 	err := row.Scan(&e.ID, &e.FamilyID, &e.DeviceID, &e.Kind, &e.Metric,
-		&e.Value, &e.Value2, &e.Unit, &e.Note, &e.Source, &e.Time)
+		&e.Value, &e.Value2, &e.Unit, &e.Note, &e.Source, &e.Time, &e.IdempotencyKey)
 	return e, err
 }
 
@@ -438,11 +521,31 @@ func (s *PostgresStore) AddEvent(e model.Event) (model.Event, error) {
 		e.Time = time.Now().UTC()
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO events (id, family_id, device_id, kind, metric, value, value2, unit, note, source, recorded_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		INSERT INTO events (id, family_id, device_id, kind, metric, value, value2, unit, note, source, recorded_at, idempotency_key)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		e.ID, e.FamilyID, e.DeviceID, e.Kind, e.Metric, e.Value, e.Value2,
-		e.Unit, e.Note, e.Source, e.Time)
+		e.Unit, e.Note, e.Source, e.Time, nullIfEmpty(e.IdempotencyKey))
 	return e, err
+}
+
+func (s *PostgresStore) GetEventByIdempotencyKey(familyID, key string) (model.Event, bool) {
+	if key == "" {
+		return model.Event{}, false
+	}
+	q := `SELECT ` + eventColumns + ` FROM events WHERE idempotency_key = $1`
+	args := []interface{}{key}
+	if familyID != "" {
+		q += ` AND family_id = $2`
+		args = append(args, familyID)
+	}
+	e, err := scanEvent(s.db.QueryRow(q, args...))
+	if err != nil {
+		if err != sql.ErrNoRows {
+			logStoreErr("get event by idempotency key", err)
+		}
+		return model.Event{}, false
+	}
+	return e, true
 }
 
 func (s *PostgresStore) ListEvents(familyID, deviceID, metric string, limit int) []model.Event {
@@ -549,11 +652,12 @@ func (s *PostgresStore) MarkMessageRead(id string) bool {
 
 // ---------------- Alerts ----------------
 
-const alertColumns = `id, family_id, device_id, type, status, message, created_at, resolved_at`
+const alertColumns = `id, family_id, device_id, type, status, severity, message, created_at, updated_at, resolved_at, resolved_by`
 
 func scanAlert(row interface{ Scan(...interface{}) error }) (model.Alert, error) {
 	var a model.Alert
-	err := row.Scan(&a.ID, &a.FamilyID, &a.DeviceID, &a.Type, &a.Status, &a.Message, &a.CreatedAt, &a.ResolvedAt)
+	err := row.Scan(&a.ID, &a.FamilyID, &a.DeviceID, &a.Type, &a.Status, &a.Severity,
+		&a.Message, &a.CreatedAt, &a.UpdatedAt, &a.ResolvedAt, &a.ResolvedBy)
 	return a, err
 }
 
@@ -567,10 +671,13 @@ func (s *PostgresStore) AddAlert(a model.Alert) (model.Alert, error) {
 	if a.Status == "" {
 		a.Status = "open"
 	}
+	if a.Severity == "" {
+		a.Severity = alertSeverity(a.Type)
+	}
 	_, err := s.db.Exec(`
-		INSERT INTO alerts (id, family_id, device_id, type, status, message, created_at, resolved_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-		a.ID, a.FamilyID, a.DeviceID, a.Type, a.Status, a.Message, a.CreatedAt, a.ResolvedAt)
+		INSERT INTO alerts (id, family_id, device_id, type, status, severity, message, created_at, updated_at, resolved_at, resolved_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		a.ID, a.FamilyID, a.DeviceID, a.Type, a.Status, a.Severity, a.Message, a.CreatedAt, a.CreatedAt, a.ResolvedAt, a.ResolvedBy)
 	return a, err
 }
 
@@ -609,11 +716,16 @@ func (s *PostgresStore) ListAlerts(familyID, status string, limit int) []model.A
 }
 
 func (s *PostgresStore) ResolveAlert(id string) (model.Alert, bool) {
+	return s.ResolveAlertBy(id, "")
+}
+
+// ResolveAlertBy 记录告警解除来源（如 cancelSos / 手动解除）。
+func (s *PostgresStore) ResolveAlertBy(id, resolvedBy string) (model.Alert, bool) {
 	now := time.Now().UTC()
 	a, err := scanAlert(s.db.QueryRow(`
-		UPDATE alerts SET status = 'resolved', resolved_at = $2
+		UPDATE alerts SET status = 'resolved', resolved_at = $2, resolved_by = $3, updated_at = $2
 		WHERE id = $1 AND status = 'open'
-		RETURNING `+alertColumns, id, now))
+		RETURNING `+alertColumns, id, now, resolvedBy))
 	if err != nil {
 		if err != sql.ErrNoRows {
 			logStoreErr("resolve alert", err)
@@ -621,4 +733,33 @@ func (s *PostgresStore) ResolveAlert(id string) (model.Alert, bool) {
 		return model.Alert{}, false
 	}
 	return a, true
+}
+
+func nullIfEmpty(v string) interface{} {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+// ResolveOpenAlerts 批量解除指定家庭/类型的未处理告警，用于误触撤回联动。
+func (s *PostgresStore) ResolveOpenAlerts(familyID, alertType, resolvedBy string) int {
+	q := `UPDATE alerts SET status = 'resolved', resolved_at = NOW(), updated_at = NOW(), resolved_by = $1
+		WHERE status = 'open'`
+	args := []interface{}{resolvedBy}
+	if familyID != "" {
+		args = append(args, familyID)
+		q += fmt.Sprintf(` AND family_id = $%d`, len(args))
+	}
+	if alertType != "" {
+		args = append(args, alertType)
+		q += fmt.Sprintf(` AND type = $%d`, len(args))
+	}
+	res, err := s.db.Exec(q, args...)
+	if err != nil {
+		logStoreErr("resolve open alerts", err)
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return int(n)
 }

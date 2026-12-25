@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/YJMQN/keepHealth-server/internal/auth"
@@ -25,10 +27,13 @@ type Server struct {
 	hub      *hub.Hub
 	notifier notify.Notifier
 	upgrader websocket.Upgrader
+	handler  http.Handler
+	metrics  *Metrics
 }
 
 func New(cfg config.Config, st store.Repository, h *hub.Hub, n notify.Notifier) *Server {
-	return &Server{
+	s := &Server{
+		metrics:  &Metrics{statusCounts: map[int]*atomic.Uint64{}},
 		cfg:      cfg,
 		store:    st,
 		hub:      h,
@@ -41,11 +46,16 @@ func New(cfg config.Config, st store.Repository, h *hub.Hub, n notify.Notifier) 
 			},
 		},
 	}
+	s.handler = s.baseMiddleware(s.routes())
+	return s
 }
 
-func (s *Server) Routes() http.Handler {
+func (s *Server) Routes() http.Handler { return s.handler }
+
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/api/v1/protocol", s.handleProtocol)
 	mux.HandleFunc("/api/v1/ws", s.handleWS)
 	mux.HandleFunc("/api/v1/auth/device", s.withAPI(s.handleRegisterDevice))
@@ -60,7 +70,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/messages/", s.withAPI(s.handleMessageByID))
 	mux.HandleFunc("/api/v1/alerts", s.withAPI(s.handleAlerts))
 	mux.HandleFunc("/api/v1/alerts/", s.withAPI(s.handleAlertByID))
-	return s.cors(mux)
+	return mux
 }
 
 func (s *Server) cors(next http.Handler) http.Handler {
@@ -84,14 +94,29 @@ func (s *Server) withAPI(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+type scopeKey string
+
+const (
+	familyScopeKey scopeKey = "familyId"
+	deviceScopeKey scopeKey = "deviceId"
+)
+
+func deviceScope(r *http.Request) (string, string, bool) {
+	f, _ := r.Context().Value(familyScopeKey).(string)
+	d, _ := r.Context().Value(deviceScopeKey).(string)
+	return f, d, f != ""
+}
+
 func (s *Server) withDeviceOrAPI(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if auth.CheckAPIToken(r, s.cfg.APIToken) {
 			fn(w, r)
 			return
 		}
-		if _, ok := s.store.GetDeviceByToken(r.Header.Get(auth.DeviceTokenHeader)); ok {
-			fn(w, r)
+		if d, ok := s.store.GetDeviceByToken(r.Header.Get(auth.DeviceTokenHeader)); ok {
+			ctx := context.WithValue(r.Context(), familyScopeKey, d.FamilyID)
+			ctx = context.WithValue(ctx, deviceScopeKey, d.ID)
+			fn(w, r.WithContext(ctx))
 			return
 		}
 		auth.WriteUnauthorized(w, "invalid X-API-Token or X-Device-Token")
@@ -112,12 +137,22 @@ func decode(r *http.Request, dst interface{}) error {
 	defer r.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
+		if strings.Contains(err.Error(), "http: request body too large") {
+			return fmt.Errorf("request body too large")
+		}
 		return err
 	}
 	if len(body) == 0 {
 		return nil
 	}
 	return json.Unmarshal(body, dst)
+}
+
+func idemKey(r *http.Request, bodyKey string) string {
+	if v := strings.TrimSpace(r.Header.Get("Idempotency-Key")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(bodyKey)
 }
 
 func queryInt(r *http.Request, key string, def int) int {
@@ -274,17 +309,31 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		q := r.URL.Query()
+		familyID, deviceID, scoped := deviceScope(r)
+		if scoped {
+			if q.Get("familyId") != "" && q.Get("familyId") != familyID {
+				writeErr(w, http.StatusForbidden, "cross-family access denied")
+				return
+			}
+			if q.Get("deviceId") != "" && q.Get("deviceId") != deviceID {
+				writeErr(w, http.StatusForbidden, "cross-device access denied")
+				return
+			}
+		} else {
+			familyID, deviceID = q.Get("familyId"), q.Get("deviceId")
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"commands": s.store.ListCommands(q.Get("familyId"), q.Get("deviceId"), q.Get("status"), queryInt(r, "limit", 100)),
+			"commands": s.store.ListCommands(familyID, deviceID, q.Get("status"), queryInt(r, "limit", 100)),
 		})
 	case http.MethodPost:
 		var req struct {
-			FamilyID string            `json:"familyId"`
-			DeviceID string            `json:"deviceId"`
-			Intent   string            `json:"intent"`
-			Source   string            `json:"source"`
-			Text     string            `json:"text"`
-			Payload  map[string]string `json:"payload"`
+			FamilyID       string            `json:"familyId"`
+			DeviceID       string            `json:"deviceId"`
+			Intent         string            `json:"intent"`
+			Source         string            `json:"source"`
+			Text           string            `json:"text"`
+			Payload        map[string]string `json:"payload"`
+			IdempotencyKey string            `json:"idempotencyKey"`
 		}
 		if err := decode(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -294,20 +343,42 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "unknown intent: "+req.Intent)
 			return
 		}
+		if sf, sd, scoped := deviceScope(r); scoped {
+			if req.FamilyID != "" && req.FamilyID != sf {
+				writeErr(w, http.StatusForbidden, "cross-family access denied")
+				return
+			}
+			if req.DeviceID != "" && req.DeviceID != sd {
+				writeErr(w, http.StatusForbidden, "cross-device access denied")
+				return
+			}
+			req.FamilyID, req.DeviceID = sf, sd
+		}
 		if req.FamilyID == "" {
 			req.FamilyID = "family-default"
 		}
 		if req.Source == "" {
 			req.Source = "system"
 		}
+		key := idemKey(r, req.IdempotencyKey)
+		if key != "" {
+			if existing, ok := s.store.GetCommandByIdempotencyKey(req.FamilyID, key); ok {
+				s.metrics.idempotentHits.Add(1)
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"command": existing, "delivered": 0, "deduplicated": true,
+				})
+				return
+			}
+		}
 		c, err := s.store.AddCommand(model.Command{
-			FamilyID: req.FamilyID,
-			DeviceID: req.DeviceID,
-			Intent:   req.Intent,
-			Source:   req.Source,
-			Text:     req.Text,
-			Payload:  req.Payload,
-			Status:   "pending",
+			FamilyID:       req.FamilyID,
+			DeviceID:       req.DeviceID,
+			Intent:         req.Intent,
+			Source:         req.Source,
+			Text:           req.Text,
+			Payload:        req.Payload,
+			Status:         "pending",
+			IdempotencyKey: key,
 		})
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
@@ -315,6 +386,9 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 		}
 		// 若指定了设备则只投递该设备；否则广播整个家庭所有在线终端。
 		delivered := s.dispatchCommand(c)
+		if req.Intent == model.IntentCancelSOS {
+			s.resolveCancelSos(req.FamilyID, "cancelSos")
+		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{"command": c, "delivered": delivered})
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -330,9 +404,11 @@ func (s *Server) dispatchCommand(c model.Command) int {
 		p.DeliveredAt = &now
 	})
 	// 通知同一家庭所有在线连接；终端按 deviceId 过滤执行，App 端用于实时展示。
-	return s.hub.BroadcastFamily(c.FamilyID, "", model.Envelope{
+	n := s.hub.BroadcastFamily(c.FamilyID, "", model.Envelope{
 		Type: "command", Payload: c, TS: now,
 	})
+	s.metrics.commandsDispatch.Add(uint64(n))
+	return n
 }
 
 func (s *Server) handleCommandByID(w http.ResponseWriter, r *http.Request) {
@@ -344,6 +420,10 @@ func (s *Server) handleCommandByID(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.store.GetCommand(id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "command not found")
+		return
+	}
+	if sf, sd, scoped := deviceScope(r); scoped && (c.FamilyID != sf || (c.DeviceID != "" && c.DeviceID != sd)) {
+		writeErr(w, http.StatusForbidden, "cross-family command access denied")
 		return
 	}
 	var req struct {
@@ -404,6 +484,17 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing kind")
 		return
 	}
+	if sf, sd, scoped := deviceScope(r); scoped {
+		if e.FamilyID != "" && e.FamilyID != sf {
+			writeErr(w, http.StatusForbidden, "cross-family access denied")
+			return
+		}
+		if e.DeviceID != "" && e.DeviceID != sd {
+			writeErr(w, http.StatusForbidden, "cross-device access denied")
+			return
+		}
+		e.FamilyID, e.DeviceID = sf, sd
+	}
 	if e.FamilyID == "" {
 		if d, ok := s.store.GetDevice(e.DeviceID); ok {
 			e.FamilyID = d.FamilyID
@@ -412,11 +503,20 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if e.FamilyID == "" {
 		e.FamilyID = "family-default"
 	}
+	e.IdempotencyKey = idemKey(r, e.IdempotencyKey)
+	if e.IdempotencyKey != "" {
+		if existing, ok := s.store.GetEventByIdempotencyKey(e.FamilyID, e.IdempotencyKey); ok {
+			s.metrics.idempotentHits.Add(1)
+			writeJSON(w, http.StatusOK, map[string]interface{}{"event": existing, "deduplicated": true})
+			return
+		}
+	}
 	saved, err := s.store.AddEvent(e)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.metrics.telemetryReceived.Add(1)
 	s.hub.BroadcastFamily(saved.FamilyID, "", model.Envelope{
 		Type: "telemetry", Payload: saved, TS: time.Now().UTC(),
 	})
@@ -447,6 +547,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// resolveCancelSos 解除同一家庭尚未处理的 SOS 告警，并广播解除事件。
+func (s *Server) resolveCancelSos(familyID, reason string) int {
+	n := s.store.ResolveOpenAlerts(familyID, "sos", reason)
+	if n > 0 {
+		s.metrics.alertsResolved.Add(uint64(n))
+		s.hub.BroadcastFamily(familyID, "", model.Envelope{
+			Type: "alert_resolved",
+			Payload: map[string]interface{}{
+				"familyId": familyID, "type": "sos", "count": n, "resolvedBy": reason,
+			},
+			TS: time.Now().UTC(),
+		})
+	}
+	return n
+}
+
 func (s *Server) raiseAlert(familyID, deviceID, alertType, msg string) {
 	a, err := s.store.AddAlert(model.Alert{
 		FamilyID: familyID, DeviceID: deviceID, Type: alertType, Message: msg,
@@ -455,6 +571,7 @@ func (s *Server) raiseAlert(familyID, deviceID, alertType, msg string) {
 		log.Printf("add alert: %v", err)
 		return
 	}
+	s.metrics.alertsRaised.Add(1)
 	s.hub.BroadcastFamily(familyID, "", model.Envelope{
 		Type: "alert", Payload: a, TS: time.Now().UTC(),
 	})
@@ -591,8 +708,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if role == "" {
 			role = "child"
 		}
+		switch role {
+		case "elder", "child", "doctor", "iot":
+		default:
+			writeErr(w, http.StatusBadRequest, "invalid ws role")
+			return
+		}
+		familyID := strings.TrimSpace(q.Get("familyId"))
+		if familyID == "" {
+			writeErr(w, http.StatusBadRequest, "familyId is required for app websocket")
+			return
+		}
 		c = &hub.Client{
-			ID: model.NewID("ws"), FamilyID: q.Get("familyId"),
+			ID: model.NewID("ws"), FamilyID: familyID,
 			Role: role, Send: make(chan []byte, 64),
 		}
 	} else {
@@ -608,10 +736,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	c.Conn = conn
 	c.LastPong = time.Now()
 	s.hub.Register(c)
-	defer s.hub.Unregister(c.ID)
+	s.metrics.wsCurrent.Add(1)
+	s.metrics.wsTotal.Add(1)
+	defer func() {
+		s.metrics.wsCurrent.Add(-1)
+		s.hub.Unregister(c.ID)
+	}()
 
 	// 握手成功回执 + 离线期间未确认指令补发
-	_ = s.hub.SendTo(c.ID, model.Envelope{
+	s.sendToClient(c.ID, model.Envelope{
 		Type: "hello",
 		Payload: map[string]interface{}{
 			"clientId": c.ID, "familyId": c.FamilyID, "deviceId": c.DeviceID,
@@ -621,7 +754,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	})
 	if c.Role == "device" {
 		for _, pending := range s.store.ListCommands(c.FamilyID, c.DeviceID, "pending", 50) {
-			_ = s.hub.SendTo(c.ID, model.Envelope{Type: "command", Payload: pending, TS: time.Now().UTC()})
+			s.sendToClient(c.ID, model.Envelope{Type: "command", Payload: pending, TS: time.Now().UTC()})
 			_, _, _ = s.store.UpdateCommand(pending.ID, func(p *model.Command) {
 				t := time.Now().UTC()
 				p.Status = "delivered"
@@ -648,14 +781,14 @@ func (s *Server) readLoop(c *hub.Client) {
 		}
 		var env model.Envelope
 		if err := json.Unmarshal(data, &env); err != nil {
-			_ = s.hub.SendTo(c.ID, model.Envelope{Type: "error", Message: "invalid json envelope", TS: time.Now().UTC()})
+			s.sendToClient(c.ID, model.Envelope{Type: "error", Message: "invalid json envelope", TS: time.Now().UTC()})
 			continue
 		}
 		switch env.Type {
 		case "ping":
-			_ = s.hub.SendTo(c.ID, model.Envelope{Type: "pong", TS: time.Now().UTC()})
+			s.sendToClient(c.ID, model.Envelope{Type: "pong", TS: time.Now().UTC()})
 		case "hello":
-			_ = s.hub.SendTo(c.ID, model.Envelope{
+			s.sendToClient(c.ID, model.Envelope{
 				Type:    "hello",
 				Payload: map[string]interface{}{"clientId": c.ID, "familyId": c.FamilyID, "serverTime": time.Now().UTC()},
 				TS:      time.Now().UTC(),
@@ -665,9 +798,26 @@ func (s *Server) readLoop(c *hub.Client) {
 		case "telemetry":
 			s.handleWSTelemetry(c, env.Payload)
 		default:
-			_ = s.hub.SendTo(c.ID, model.Envelope{Type: "error", Message: "unsupported type: " + env.Type, TS: time.Now().UTC()})
+			s.sendToClient(c.ID, model.Envelope{Type: "error", Message: "unsupported type: " + env.Type, TS: time.Now().UTC()})
 		}
 	}
+}
+
+// sendWS 定向发送并统计背压丢弃。
+func (s *Server) sendToClient(id string, env model.Envelope) bool {
+	if !s.hub.SendTo(id, env) {
+		s.metrics.wsDrops.Add(1)
+		return false
+	}
+	return true
+}
+
+func (s *Server) sendWS(c *hub.Client, env model.Envelope) bool {
+	if !s.hub.SendTo(c.ID, env) {
+		s.metrics.wsDrops.Add(1)
+		return false
+	}
+	return true
 }
 
 func (s *Server) writeLoop(c *hub.Client) {
@@ -681,6 +831,7 @@ func (s *Server) writeLoop(c *hub.Client) {
 			}
 			_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := c.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				s.metrics.wsDrops.Add(1)
 				return
 			}
 		case <-ticker.C:
@@ -706,12 +857,16 @@ func (s *Server) handleWSAck(c *hub.Client, raw interface{}) {
 		return
 	}
 	cached, ok := s.store.GetCommand(req.CommandID)
-	if !ok {
+	if !ok || c.FamilyID == "" || cached.FamilyID != c.FamilyID {
+		return
+	}
+	if c.Role == "device" && cached.DeviceID != "" && cached.DeviceID != c.DeviceID {
 		return
 	}
 	if req.Status == "" {
 		req.Status = "acked"
 	}
+	s.metrics.commandsAcked.Add(1)
 	updated, _, _ := s.store.UpdateCommand(req.CommandID, func(p *model.Command) {
 		p.Status = req.Status
 		p.ReplyText = req.ReplyText
@@ -720,6 +875,7 @@ func (s *Server) handleWSAck(c *hub.Client, raw interface{}) {
 	})
 	s.hub.BroadcastFamily(c.FamilyID, "", model.Envelope{Type: "ack", Payload: updated, TS: time.Now().UTC()})
 	if cached.Intent == model.IntentSOS && req.Status == "acked" && strings.Contains(req.ReplyText, "取消") {
+		s.resolveCancelSos(cached.FamilyID, "cancelSos")
 		_, _ = s.store.AddEvent(model.Event{
 			FamilyID: cached.FamilyID, DeviceID: cached.DeviceID,
 			Kind: "command_result", Note: req.ReplyText, Source: cached.Intent,
@@ -736,16 +892,33 @@ func (s *Server) handleWSTelemetry(c *hub.Client, raw interface{}) {
 	if err := json.Unmarshal(b, &e); err != nil || e.Kind == "" {
 		return
 	}
-	if e.FamilyID == "" {
-		e.FamilyID = c.FamilyID
+	if c.FamilyID == "" || (e.FamilyID != "" && e.FamilyID != c.FamilyID) {
+		return
 	}
-	if e.DeviceID == "" {
+	e.FamilyID = c.FamilyID
+	if c.Role == "device" {
 		e.DeviceID = c.DeviceID
+	} else if e.DeviceID == "" {
+		e.DeviceID = c.DeviceID
+	}
+	if e.IdempotencyKey != "" {
+		if _, ok := s.store.GetEventByIdempotencyKey(e.FamilyID, e.IdempotencyKey); ok {
+			s.metrics.idempotentHits.Add(1)
+			s.sendToClient(c.ID, model.Envelope{
+				Type: "ack",
+				Payload: map[string]interface{}{
+					"deduplicated": true, "idempotencyKey": e.IdempotencyKey,
+				},
+				TS: time.Now().UTC(),
+			})
+			return
+		}
 	}
 	saved, err := s.store.AddEvent(e)
 	if err != nil {
 		return
 	}
+	s.metrics.telemetryReceived.Add(1)
 	s.hub.BroadcastFamily(saved.FamilyID, "", model.Envelope{Type: "telemetry", Payload: saved, TS: time.Now().UTC()})
 	if saved.Kind == "sos" || saved.Kind == "fall" {
 		msg := "家庭物联网终端触发紧急呼救，请立即关注！"

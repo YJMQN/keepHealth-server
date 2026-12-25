@@ -23,10 +23,12 @@ type Repository interface {
 
 	AddCommand(c model.Command) (model.Command, error)
 	GetCommand(id string) (model.Command, bool)
+	GetCommandByIdempotencyKey(familyID, key string) (model.Command, bool)
 	UpdateCommand(id string, mutate func(*model.Command)) (model.Command, bool, error)
 	ListCommands(familyID, deviceID, status string, limit int) []model.Command
 
 	AddEvent(e model.Event) (model.Event, error)
+	GetEventByIdempotencyKey(familyID, key string) (model.Event, bool)
 	ListEvents(familyID, deviceID, metric string, limit int) []model.Event
 
 	AddMessage(m model.Message) (model.Message, error)
@@ -36,8 +38,11 @@ type Repository interface {
 	AddAlert(a model.Alert) (model.Alert, error)
 	ListAlerts(familyID, status string, limit int) []model.Alert
 	ResolveAlert(id string) (model.Alert, bool)
+	ResolveAlertBy(id, resolvedBy string) (model.Alert, bool)
+	ResolveOpenAlerts(familyID, alertType, resolvedBy string) int
 
 	Ping(ctx context.Context) error
+	ExpireCommands(olderThan time.Time) int
 	Close() error
 }
 
@@ -68,6 +73,20 @@ func NewMemory() *MemoryStore {
 }
 
 func (s *MemoryStore) Ping(context.Context) error { return nil }
+
+func (s *MemoryStore) ExpireCommands(olderThan time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for id, c := range s.state.Commands {
+		if c.Status == "pending" && c.CreatedAt.Before(olderThan) {
+			c.Status = "expired"
+			s.state.Commands[id] = c
+			n++
+		}
+	}
+	return n
+}
 
 func (s *MemoryStore) Close() error { return nil }
 
@@ -218,6 +237,20 @@ func (s *MemoryStore) AddCommand(c model.Command) (model.Command, error) {
 	return c, nil
 }
 
+func (s *MemoryStore) GetCommandByIdempotencyKey(familyID, key string) (model.Command, bool) {
+	if key == "" {
+		return model.Command{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.state.Commands {
+		if c.IdempotencyKey == key && (familyID == "" || c.FamilyID == familyID) {
+			return c, true
+		}
+	}
+	return model.Command{}, false
+}
+
 func (s *MemoryStore) GetCommand(id string) (model.Command, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -270,6 +303,20 @@ func (s *MemoryStore) AddEvent(e model.Event) (model.Event, error) {
 	}
 	s.state.Events = append([]model.Event{e}, s.state.Events...)
 	return e, nil
+}
+
+func (s *MemoryStore) GetEventByIdempotencyKey(familyID, key string) (model.Event, bool) {
+	if key == "" {
+		return model.Event{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.state.Events {
+		if e.IdempotencyKey == key && (familyID == "" || e.FamilyID == familyID) {
+			return e, true
+		}
+	}
+	return model.Event{}, false
 }
 
 func (s *MemoryStore) ListEvents(familyID, deviceID, metric string, limit int) []model.Event {
@@ -328,6 +375,17 @@ func (s *MemoryStore) MarkMessageRead(id string) bool {
 	return false
 }
 
+func alertSeverity(alertType string) string {
+	switch alertType {
+	case "sos", "fall":
+		return "critical"
+	case "geofence":
+		return "high"
+	default:
+		return "medium"
+	}
+}
+
 func (s *MemoryStore) AddAlert(a model.Alert) (model.Alert, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,6 +397,9 @@ func (s *MemoryStore) AddAlert(a model.Alert) (model.Alert, error) {
 	}
 	if a.Status == "" {
 		a.Status = "open"
+	}
+	if a.Severity == "" {
+		a.Severity = alertSeverity(a.Type)
 	}
 	s.state.Alerts = append([]model.Alert{a}, s.state.Alerts...)
 	return a, nil
@@ -361,17 +422,48 @@ func (s *MemoryStore) ListAlerts(familyID, status string, limit int) []model.Ale
 }
 
 func (s *MemoryStore) ResolveAlert(id string) (model.Alert, bool) {
+	return s.ResolveAlertBy(id, "")
+}
+
+func (s *MemoryStore) ResolveAlertBy(id, resolvedBy string) (model.Alert, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	for i := range s.state.Alerts {
-		if s.state.Alerts[i].ID == id {
+		if s.state.Alerts[i].ID == id && s.state.Alerts[i].Status == "open" {
 			s.state.Alerts[i].Status = "resolved"
 			s.state.Alerts[i].ResolvedAt = &now
+			s.state.Alerts[i].ResolvedBy = resolvedBy
+			s.state.Alerts[i].UpdatedAt = now
 			return s.state.Alerts[i], true
 		}
 	}
 	return model.Alert{}, false
+}
+
+func (s *MemoryStore) ResolveOpenAlerts(familyID, alertType, resolvedBy string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	n := 0
+	for i := range s.state.Alerts {
+		a := &s.state.Alerts[i]
+		if a.Status != "open" {
+			continue
+		}
+		if familyID != "" && a.FamilyID != familyID {
+			continue
+		}
+		if alertType != "" && a.Type != alertType {
+			continue
+		}
+		a.Status = "resolved"
+		a.ResolvedAt = &now
+		a.ResolvedBy = resolvedBy
+		a.UpdatedAt = now
+		n++
+	}
+	return n
 }
 
 func (s *MemoryStore) Snapshot() State {

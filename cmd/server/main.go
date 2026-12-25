@@ -20,7 +20,7 @@ import (
 func main() {
 	cfg := config.Load()
 	st, err := store.OpenPostgres(cfg.DatabaseURL, cfg.DBMaxOpenConns, cfg.DBMaxIdleConns,
-		cfg.DBConnMaxLifetime, cfg.DBConnectTimeout)
+		cfg.DBConnMaxLifetime, cfg.DBConnectTimeout, cfg.DBRetryBackoff)
 	if err != nil {
 		log.Fatalf("open postgres store: %v", err)
 	}
@@ -29,6 +29,33 @@ func main() {
 			log.Printf("close postgres: %v", err)
 		}
 	}()
+
+	// 启动时清理超时未执行的离线指令，并周期性执行过期策略。
+	if cfg.CommandTTL > 0 {
+		if n := st.ExpireCommands(time.Now().UTC().Add(-cfg.CommandTTL)); n > 0 {
+			log.Printf("expired %d stale pending commands on startup", n)
+		}
+		stopCleanup := make(chan struct{})
+		defer close(stopCleanup)
+		interval := cfg.CleanupInterval
+		if interval <= 0 {
+			interval = 5 * time.Minute
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					if n := st.ExpireCommands(time.Now().UTC().Add(-cfg.CommandTTL)); n > 0 {
+						log.Printf("expired %d stale pending commands", n)
+					}
+				case <-stopCleanup:
+					return
+				}
+			}
+		}()
+	}
 
 	h := hub.New()
 	var n notify.Notifier = notify.LogNotifier{}
